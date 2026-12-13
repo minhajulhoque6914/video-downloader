@@ -13,6 +13,8 @@ import re
 import shutil
 import tempfile
 import threading
+import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -31,6 +33,112 @@ MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024     # 2 GB sanity limit
 # One download at a time (free cloud tiers are small); others get a
 # friendly "busy" message instead of crashing the server.
 download_lock = threading.Lock()
+
+
+# --------------------------------------------------------------------------
+# Download jobs with progress (polled by the frontend progress bar)
+# --------------------------------------------------------------------------
+
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+JOB_TTL_SECONDS = 30 * 60
+
+
+def cleanup_jobs():
+    now = time.time()
+    with JOBS_LOCK:
+        stale = [jid for jid, j in JOBS.items()
+                 if j["status"] in ("done", "error")
+                 and now - j["created"] > JOB_TTL_SECONDS]
+        for jid in stale:
+            tmp = JOBS[jid].get("tmp_dir")
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+            del JOBS[jid]
+
+
+def new_job():
+    cleanup_jobs()
+    job_id = uuid.uuid4().hex[:12]
+    job = {
+        "status": "starting",       # starting|downloading|merging|done|error
+        "percent": 0.0,
+        "downloaded_bytes": 0,
+        "total_bytes": None,
+        "speed": None,
+        "eta_seconds": None,
+        "filename": None,
+        "path": None,
+        "size_bytes": None,
+        "error": None,
+        "created": time.time(),
+        "tmp_dir": None,
+        "file_path": None,
+        "media_type": None,
+    }
+    with JOBS_LOCK:
+        JOBS[job_id] = job
+    return job_id, job
+
+
+def make_hooks(job):
+    """yt-dlp progress/postprocessor hooks that update the job dict.
+    Video+audio are two streams: bytes are aggregated across streams,
+    so percent may step back when the second stream starts (truthful
+    overall progress)."""
+    streams = {}
+
+    def progress_hook(d):
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            streams[d.get("filename")] = (d.get("downloaded_bytes") or 0,
+                                           total)
+            downloaded = sum(v[0] for v in streams.values())
+            totals = [v[1] for v in streams.values() if v[1]]
+            agg_total = sum(totals) if totals else None
+            job.update(
+                status="downloading",
+                percent=(downloaded / agg_total * 100) if agg_total else None,
+                downloaded_bytes=downloaded,
+                total_bytes=agg_total,
+                speed=d.get("speed"),
+                eta_seconds=d.get("eta"),
+            )
+        elif d.get("status") == "finished":
+            total = d.get("total_bytes") or d.get("downloaded_bytes")
+            streams[d.get("filename")] = (d.get("downloaded_bytes") or 0,
+                                           total)
+            downloaded = sum(v[0] for v in streams.values())
+            totals = [v[1] for v in streams.values() if v[1]]
+            agg_total = sum(totals) if totals else None
+            job.update(
+                downloaded_bytes=downloaded,
+                total_bytes=agg_total,
+                percent=(downloaded / agg_total * 100) if agg_total else None,
+                speed=None,
+                eta_seconds=None,
+            )
+
+    def postprocessor_hook(d):
+        if d.get("status") == "started":
+            job.update(status="merging", percent=100.0,
+                       speed=None, eta_seconds=0)
+
+    return progress_hook, postprocessor_hook
+
+
+@app.get("/api/progress/{job_id}")
+def api_progress(job_id: str):
+    cleanup_jobs()
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(
+            status_code=404,
+            detail="ডাউনলোডের তথ্য পাওয়া যাচ্ছে না / Download job not found")
+    return {k: job.get(k) for k in (
+        "status", "percent", "downloaded_bytes", "total_bytes", "speed",
+        "eta_seconds", "filename", "path", "size_bytes", "error")}
 
 
 class UrlRequest(BaseModel):
@@ -117,6 +225,67 @@ def safe_filename(title: str, ext: str) -> str:
     return f"{name}.{ext}"
 
 
+def quality_options(info, heights):
+    """Dropdown entries with approximate download sizes: best video
+    format at each height + best audio (they are merged on download).
+    Size omitted when yt-dlp doesn't report it — never guessed, except
+    MP3 which can be estimated from duration x audio bitrate."""
+    formats = info.get("formats") or []
+
+    def fmt_size(f):
+        size = f.get("filesize") or f.get("filesize_approx")
+        if not size and f.get("tbr") and info.get("duration"):
+            # Some formats (e.g. YouTube premium) report no filesize;
+            # bitrate x duration is the standard approximation.
+            size = f["tbr"] * 1000 / 8 * info["duration"]
+        return size
+
+    def has_video(f):
+        return f.get("vcodec") not in (None, "none")
+
+    def has_audio(f):
+        return f.get("acodec") not in (None, "none")
+
+    audio_only = [f for f in formats if has_audio(f) and not has_video(f)]
+    best_audio = max(audio_only,
+                     key=lambda f: f.get("abr") or f.get("tbr") or 0,
+                     default=None)
+    best_audio_size = fmt_size(best_audio) if best_audio else None
+
+    def size_at_height(h):
+        vids = [f for f in formats if has_video(f) and f.get("height") == h]
+        if not vids:
+            return None
+        best = max(vids, key=lambda f: f.get("tbr") or 0)
+        size = fmt_size(best)
+        if not size:
+            return None
+        if not has_audio(best):        # video-only: audio merged in
+            if not best_audio_size:
+                return None
+            size += best_audio_size
+        return size
+
+    def entry(value, size_bytes):
+        if size_bytes:
+            mb = size_bytes / 1048576
+            mb = round(mb) if mb >= 10 else round(mb, 1)
+            return {"label": f"{value} — ~{mb} MB", "value": value,
+                    "size_mb": mb}
+        return {"label": value, "value": value, "size_mb": None}
+
+    options = [entry("Best", size_at_height(heights[0]) if heights else None)]
+    options += [entry(f"{h}p", size_at_height(h)) for h in heights]
+
+    mp3_size = best_audio_size
+    if not mp3_size and best_audio and info.get("duration"):
+        abr = best_audio.get("abr") or best_audio.get("tbr")
+        if abr:
+            mp3_size = info["duration"] * abr * 1000 / 8
+    options.append(entry("Audio MP3", mp3_size))
+    return options
+
+
 # --------------------------------------------------------------------------
 # API
 # --------------------------------------------------------------------------
@@ -149,9 +318,9 @@ def api_info(req: UrlRequest):
     # All actually-available heights (Facebook may expose e.g. 540/640/1280
     # only — filtering to a fixed list left just "Best").
     heights = sorted(
-        {f.get("height") for f in info.get("formats", []) if f.get("height")},
+        {f.get("height") for f in info.get("formats", []) if f.get("height") and f.get("vcodec") not in (None, "none")},
         reverse=True)
-    available = ["Best"] + [f"{h}p" for h in heights[:8]] + ["Audio MP3"]
+    available = quality_options(info, heights[:8])
 
     return {
         "title": info.get("title") or "(untitled)",
@@ -175,7 +344,15 @@ def api_download(req: DownloadRequest):
             detail="সার্ভার এখন ব্যস্ত, একটু পরে আবার চেষ্টা করুন। / "
                    "Server is busy with another download, please retry shortly.")
 
+    job_id, job = new_job()
+    threading.Thread(target=run_download_job, args=(job, url, quality),
+                     daemon=True).start()
+    return {"job_id": job_id}
+
+
+def run_download_job(job, url, quality):
     tmp_dir = tempfile.mkdtemp(prefix="vdl_")
+    job["tmp_dir"] = tmp_dir
     try:
         opts = base_opts()
         # Fixed temp name — raw titles (long Bengali + hashtags) can exceed
@@ -183,6 +360,9 @@ def api_download(req: DownloadRequest):
         # applied later via Content-Disposition (safe_filename).
         opts["outtmpl"] = os.path.join(tmp_dir, "video.%(ext)s")
         opts["max_filesize"] = MAX_FILE_BYTES
+        progress_hook, pp_hook = make_hooks(job)
+        opts["progress_hooks"] = [progress_hook]
+        opts["postprocessor_hooks"] = [pp_hook]
         if quality == "Audio MP3":
             opts["format"] = "ba/b"
             opts["postprocessors"] = [{
@@ -203,32 +383,47 @@ def api_download(req: DownloadRequest):
 
         files = [p for p in Path(tmp_dir).iterdir() if p.is_file()]
         if not files:
-            raise HTTPException(
-                status_code=400,
-                detail="ফাইল তৈরি হয়নি, আবার চেষ্টা করুন। / "
-                       "No file was produced, please retry.")
+            raise RuntimeError("no file produced")
         file_path = max(files, key=lambda p: p.stat().st_size)
         ext = file_path.suffix.lstrip(".") or "mp4"
-        media_type = "audio/mpeg" if ext == "mp3" else "video/mp4"
-
-        def cleanup():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            download_lock.release()
-
-        return FileResponse(
-            path=str(file_path),
-            media_type=media_type,
-            filename=safe_filename(title, ext),
-            background=BackgroundTask(cleanup),
-        )
-    except HTTPException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        download_lock.release()
-        raise
+        size = file_path.stat().st_size
+        # File stays in tmp_dir until the browser fetches /api/file/{job_id}
+        # (cleanup then, or by job TTL if never fetched).
+        job.update(status="done", percent=100.0, downloaded_bytes=size,
+                   total_bytes=size, speed=None, eta_seconds=0,
+                   filename=safe_filename(title, ext), size_bytes=size,
+                   file_path=str(file_path),
+                   media_type="audio/mpeg" if ext == "mp3" else "video/mp4")
     except Exception as exc:
+        job.update(status="error", error=friendly_error(exc),
+                   speed=None, eta_seconds=None)
         shutil.rmtree(tmp_dir, ignore_errors=True)
+    finally:
         download_lock.release()
-        raise HTTPException(status_code=400, detail=friendly_error(exc))
+
+
+@app.get("/api/file/{job_id}")
+def api_file(job_id: str):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    if not job or job["status"] != "done" or not job.get("file_path") \
+            or not Path(job["file_path"]).is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="ফাইল তৈরি হয়নি বা মেয়াদ শেষ / "
+                   "File not ready or expired, please download again.")
+
+    def cleanup():
+        shutil.rmtree(job.get("tmp_dir"), ignore_errors=True)
+        with JOBS_LOCK:
+            JOBS.pop(job_id, None)
+
+    return FileResponse(
+        path=job["file_path"],
+        media_type=job["media_type"],
+        filename=job["filename"],
+        background=BackgroundTask(cleanup),
+    )
 
 
 @app.get("/health")
@@ -279,6 +474,13 @@ PAGE = """<!DOCTYPE html>
     border: 4px solid #334155; border-top-color: #2563eb;
     border-radius: 50%; animation: spin 0.9s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  #progressWrap { display: none; margin-top: 18px; }
+  #progressBarOuter { height: 16px; background: #0f172a;
+    border: 1px solid #334155; border-radius: 999px; overflow: hidden; }
+  #progressBar { height: 100%; width: 0%; background: #2563eb;
+    border-radius: 999px; transition: width .4s ease; }
+  #progressText { margin-top: 8px; font-size: 14px; color: #cbd5e1;
+    line-height: 1.5; }
   .foot { color: #64748b; font-size: 12px; margin-top: 22px;
           text-align: center; }
 </style>
@@ -302,6 +504,14 @@ PAGE = """<!DOCTYPE html>
     <select id="quality"></select>
     <button id="downloadBtn" onclick="downloadVideo()">
       ⬇️ ডাউনলোড করুন / Download</button>
+    <div id="saveLoc" style="margin-top:12px;font-size:13px;color:#94a3b8;">
+      📁 ফাইলটি browser দিয়ে আপনার device-এর Downloads ফোল্ডারে নামবে। /
+      The file will download through your browser to your device's
+      Downloads folder.</div>
+    <div id="progressWrap">
+      <div id="progressBarOuter"><div id="progressBar"></div></div>
+      <div id="progressText"></div>
+    </div>
   </div>
 
   <div class="spinner" id="spinner"></div>
@@ -315,8 +525,9 @@ const $ = id => document.getElementById(id);
 function setStatus(msg, cls) {
   const s = $("status"); s.textContent = msg; s.className = cls || "";
 }
-function busy(on) {
-  $("spinner").style.display = on ? "block" : "none";
+function busy(on, spinner) {
+  $("spinner").style.display =
+    (on && spinner !== false) ? "block" : "none";
   $("fetchBtn").disabled = on;
   const d = $("downloadBtn"); if (d) d.disabled = on;
 }
@@ -324,6 +535,52 @@ function fmtDuration(sec) {
   if (!sec) return "";
   const m = Math.floor(sec / 60), s = sec % 60;
   return m + ":" + String(s).padStart(2, "0");
+}
+function fmtMB(b) {
+  if (b == null) return "?";
+  return (b / 1048576).toFixed(1);
+}
+function fmtETA(s) {
+  if (s == null || !isFinite(s)) return "";
+  s = Math.round(s);
+  if (s > 7200) return "";  // speed still ramping up, estimate useless
+  if (s >= 3600) return Math.floor(s / 3600) + "h " +
+    Math.floor((s % 3600) / 60) + "m";
+  const m = Math.floor(s / 60);
+  return m > 0 ? m + "m " + (s % 60) + "s" : s + "s";
+}
+function showProgress(p) {
+  $("progressWrap").style.display = "block";
+  const pct = p.percent == null ? null
+    : Math.max(0, Math.min(100, p.percent));
+  $("progressBar").style.width = (pct == null ? 5 : pct) + "%";
+  let txt;
+  if (p.status === "starting") {
+    txt = "শুরু হচ্ছে… / Starting…";
+  } else if (p.status === "merging") {
+    txt = "🔧 জোড়া লাগানো / প্রসেস হচ্ছে… / Merging / processing…";
+  } else if (p.status === "done") {
+    txt = "✅ 100% • " + fmtMB(p.size_bytes || p.downloaded_bytes) + " MB";
+  } else {
+    txt = "⬇️ ডাউনলোড হচ্ছে / Downloading: " +
+      (pct == null ? "…" : pct.toFixed(1) + "%") + " • " +
+      fmtMB(p.downloaded_bytes) + " / " + fmtMB(p.total_bytes) + " MB";
+    if (p.speed) txt += " • " + fmtMB(p.speed) + " MB/s";
+    const eta = fmtETA(p.eta_seconds);
+    if (eta) txt += " • বাকি / ETA " + eta;
+  }
+  $("progressText").textContent = txt;
+}
+async function pollJob(jobId) {
+  while (true) {
+    const r = await fetch("/api/progress/" + jobId);
+    const p = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(p.detail || "Progress check failed");
+    showProgress(p);
+    if (p.status === "done") return p;
+    if (p.status === "error") throw new Error(p.error || "Download failed");
+    await new Promise(res => setTimeout(res, 500));
+  }
 }
 async function fetchInfo() {
   const url = $("url").value.trim();
@@ -344,7 +601,7 @@ async function fetchInfo() {
     const q = $("quality"); q.innerHTML = "";
     data.qualities.forEach(x => {
       const o = document.createElement("option");
-      o.value = x; o.textContent = x; q.appendChild(o);
+      o.value = x.value; o.textContent = x.label; q.appendChild(o);
     });
     $("preview").style.display = "block";
     setStatus("কোয়ালিটি বেছে ডাউনলোড করুন / Pick a quality and download.", "ok");
@@ -356,23 +613,31 @@ async function fetchInfo() {
 async function downloadVideo() {
   const url = $("url").value.trim();
   const quality = $("quality").value;
-  busy(true);
-  setStatus("ডাউনলোড হচ্ছে, অপেক্ষা করুন… বড় ভিডিওতে সময় লাগতে পারে।\\n" +
-            "Downloading, please wait… large videos take a while.");
+  busy(true, false);
+  setStatus("");
+  $("progressWrap").style.display = "block";
+  $("progressBar").style.width = "0%";
+  $("progressText").textContent = "শুরু হচ্ছে… / Starting…";
   try {
     const r = await fetch("/api/download", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({url, quality})
     });
-    if (!r.ok) {
-      const data = await r.json().catch(() => ({}));
-      throw new Error(data.detail || "Download failed");
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.detail || "Download failed");
+    const p = await pollJob(data.job_id);
+    $("progressText").textContent =
+      "📤 ফাইল পাঠানো হচ্ছে… / Sending file to your browser…";
+    const fr = await fetch("/api/file/" + data.job_id);
+    if (!fr.ok) {
+      const fd = await fr.json().catch(() => ({}));
+      throw new Error(fd.detail || "Download failed");
     }
-    const blob = await r.blob();
-    const disp = r.headers.get("Content-Disposition") || "";
-    const m = disp.match(/filename\\*=UTF-8''([^;]+)/) ||
+    const blob = await fr.blob();
+    const disp = fr.headers.get("Content-Disposition") || "";
+    const m = disp.match(/filename\*=UTF-8''([^;]+)/) ||
               disp.match(/filename="?([^";]+)"?/);
-    const name = m ? decodeURIComponent(m[1]) : "video.mp4";
+    const name = m ? decodeURIComponent(m[1]) : (p.filename || "video.mp4");
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = name;
