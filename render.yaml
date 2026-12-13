@@ -1,0 +1,10 @@
+# Render.com alternative deploy (free tier).
+# In Render: New > Blueprint > connect this repo, or
+# New > Web Service > Docker, and point it at this folder.
+services:
+  - type: web
+    name: video-downloader
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
