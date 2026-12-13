@@ -224,6 +224,27 @@ def health():
     return {"ok": True}
 
 
+@app.get("/api/debug-pot")
+def debug_pot():
+    """Temporary diagnostic: is the bgutil PO-token server up?"""
+    import urllib.request
+    out = {}
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:4416/ping",
+                                    timeout=10) as resp:
+            out["ping_status"] = resp.status
+            out["ping_body"] = resp.read().decode("utf-8", "replace")[:500]
+    except Exception as exc:  # noqa: BLE001
+        out["ping_error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        out["bgutil_log_tail"] = Path("/tmp/bgutil.log").read_text(
+            errors="replace")[-2000:]
+    except Exception as exc:  # noqa: BLE001
+        out["log_error"] = f"{type(exc).__name__}: {exc}"
+    out["yt_dlp_version"] = yt_dlp.version.__version__
+    return out
+
+
 # --------------------------------------------------------------------------
 # Frontend (single page, Bengali + English, mobile-friendly)
 # --------------------------------------------------------------------------
