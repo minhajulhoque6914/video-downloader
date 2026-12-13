@@ -245,6 +245,39 @@ def debug_pot():
     return out
 
 
+@app.get("/api/debug-yt")
+def debug_yt():
+    """Temporary diagnostic: verbose yt-dlp extraction log for one video."""
+    lines = []
+
+    class Logger:
+        def debug(self, msg):
+            lines.append(msg)
+
+        def info(self, msg):
+            lines.append(msg)
+
+        def warning(self, msg):
+            lines.append("WARNING: " + msg)
+
+        def error(self, msg):
+            lines.append("ERROR: " + msg)
+
+    opts = base_opts()
+    opts.update({"skip_download": True, "verbose": True, "quiet": False,
+                 "no_warnings": False, "logger": Logger()})
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(
+                "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                download=False)
+        result = {"ok": True, "title": info.get("title")}
+    except Exception as exc:  # noqa: BLE001
+        result = {"ok": False, "error": str(exc)[:500]}
+    result["log_tail"] = "\n".join(lines)[-6000:]
+    return result
+
+
 # --------------------------------------------------------------------------
 # Frontend (single page, Bengali + English, mobile-friendly)
 # --------------------------------------------------------------------------
