@@ -1518,7 +1518,7 @@ function downloadPlaylist() {
 let queue = [];
 let queueRunning = false;
 function addQueueFromTextarea() {
-  const urls = $("queueUrls").value.split("\n")
+  const urls = $("queueUrls").value.split("\\n")
     .map(s => s.trim()).filter(Boolean);
   if (!urls.length) {
     setStatus("আগে লিংক দিন / Paste links first", "error");
@@ -1542,7 +1542,7 @@ function renderQueue() {
   ul.innerHTML = "";
   queue.forEach((item, i) => {
     const li = document.createElement("li");
-    let txt = (i + 1) + ". " + item.url + "\n";
+    let txt = (i + 1) + ". " + item.url + "\\n";
     if (item.status === "waiting") txt += "⏳ অপেক্ষায় / Waiting";
     else if (item.status === "downloading")
       txt += "⬇️ " + Math.round(item.percent || 0) + "%";
@@ -1631,9 +1631,9 @@ async function loadHistory() {
   }
   items.slice(0, 50).forEach(h => {
     const li = document.createElement("li");
-    li.textContent = (h.title || h.filename || "") + "\n" +
+    li.textContent = (h.title || h.filename || "") + "\\n" +
       (h.filename || "") + " • " + (h.quality || "") + " • " +
-      (h.date || "") + (h.path ? "\n" + h.path : "");
+      (h.date || "") + (h.path ? "\\n" + h.path : "");
     const btn = document.createElement("button");
     btn.type = "button"; btn.className = "chapterBtn";
     btn.textContent = "🔁 আবার নামান / Re-download";
@@ -1736,10 +1736,10 @@ async function downloadVideo() {
     setStatus(e.message, "error");
   } finally { busy(false); }
 }
-loadHistory();
 $("url").addEventListener("keydown", e => {
   if (e.key === "Enter") fetchInfo();
 });
+try { loadHistory().catch(() => {}); } catch (e) {}
 </script>
 <script src="https://www.youtube.com/iframe_api"></script>
 </body>
