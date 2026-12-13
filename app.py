@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import yt_dlp
+from yt_dlp.utils import download_range_func
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
@@ -75,13 +76,16 @@ def new_job():
         "tmp_dir": None,
         "file_path": None,
         "media_type": None,
+        "segment_index": 1,
+        "segment_total": 1,
+        "files": None,
     }
     with JOBS_LOCK:
         JOBS[job_id] = job
     return job_id, job
 
 
-def make_hooks(job):
+def make_hooks(job, seg_index=1, seg_total=1, completed_bytes=0):
     """yt-dlp progress/postprocessor hooks that update the job dict.
     Video+audio are two streams: bytes are aggregated across streams,
     so percent may step back when the second stream starts (truthful
@@ -96,11 +100,14 @@ def make_hooks(job):
             downloaded = sum(v[0] for v in streams.values())
             totals = [v[1] for v in streams.values() if v[1]]
             agg_total = sum(totals) if totals else None
+            frac = (downloaded / agg_total) if agg_total else 0
             job.update(
                 status="downloading",
-                percent=(downloaded / agg_total * 100) if agg_total else None,
-                downloaded_bytes=downloaded,
-                total_bytes=agg_total,
+                percent=((seg_index - 1) + min(frac, 1)) / seg_total * 100
+                        if agg_total else None,
+                downloaded_bytes=completed_bytes + downloaded,
+                total_bytes=(completed_bytes + agg_total)
+                            if agg_total else None,
                 speed=d.get("speed"),
                 eta_seconds=d.get("eta"),
             )
@@ -111,17 +118,21 @@ def make_hooks(job):
             downloaded = sum(v[0] for v in streams.values())
             totals = [v[1] for v in streams.values() if v[1]]
             agg_total = sum(totals) if totals else None
+            frac = (downloaded / agg_total) if agg_total else 0
             job.update(
-                downloaded_bytes=downloaded,
-                total_bytes=agg_total,
-                percent=(downloaded / agg_total * 100) if agg_total else None,
+                downloaded_bytes=completed_bytes + downloaded,
+                total_bytes=(completed_bytes + agg_total)
+                            if agg_total else None,
+                percent=((seg_index - 1) + min(frac, 1)) / seg_total * 100
+                        if agg_total else None,
                 speed=None,
                 eta_seconds=None,
             )
 
     def postprocessor_hook(d):
         if d.get("status") == "started":
-            job.update(status="merging", percent=100.0,
+            job.update(status="merging",
+                       percent=seg_index / seg_total * 100,
                        speed=None, eta_seconds=0)
 
     return progress_hook, postprocessor_hook
@@ -138,7 +149,8 @@ def api_progress(job_id: str):
             detail="ডাউনলোডের তথ্য পাওয়া যাচ্ছে না / Download job not found")
     return {k: job.get(k) for k in (
         "status", "percent", "downloaded_bytes", "total_bytes", "speed",
-        "eta_seconds", "filename", "path", "size_bytes", "error")}
+        "eta_seconds", "filename", "path", "size_bytes", "error",
+        "segment_index", "segment_total", "files")}
 
 
 class UrlRequest(BaseModel):
@@ -148,6 +160,7 @@ class UrlRequest(BaseModel):
 class DownloadRequest(BaseModel):
     url: str
     quality: str = "Best"
+    segments: list = []
 
 
 # --------------------------------------------------------------------------
@@ -286,6 +299,67 @@ def quality_options(info, heights):
     return options
 
 
+class SegmentError(Exception):
+    pass
+
+
+def validate_segments(raw, duration=None):
+    """[(start, end), ...] in seconds; friendly errors on bad input."""
+    segs = []
+    for item in (raw or [])[:50]:
+        try:
+            start = float(item.get("start"))
+            end = float(item.get("end"))
+        except (AttributeError, TypeError, ValueError):
+            raise SegmentError(
+                "অংশের সময় ঠিকমতো দিন (যেমন 1:30) / "
+                "Enter segment times like 1:30")
+        if start < 0 or end <= start:
+            raise SegmentError(
+                "শেষের সময় শুরুর চেয়ে বড় হতে হবে / "
+                "End time must be after start time")
+        if duration and end > duration + 1:
+            raise SegmentError(
+                "শেষের সময় ভিডিওর দৈর্ঘ্যের চেয়ে বেশি / "
+                "End time is beyond the video duration")
+        segs.append((start, min(end, duration) if duration else end))
+    return segs
+
+
+def fmt_clip_time(sec):
+    sec = int(round(sec))
+    h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
+    return f"{h:02d}-{m:02d}-{s:02d}" if h else f"{m:02d}-{s:02d}"
+
+
+def clip_filename(title, ext, index, start, end):
+    base = safe_filename(title, "x")[:-2][:60].strip(" .") or "video"
+    return (f"{base}_clip{index}_{fmt_clip_time(start)}_"
+            f"{fmt_clip_time(end)}.{ext}")
+
+
+def preview_info(info):
+    """Playable preview: YouTube embed, else a progressive stream URL
+    for HTML5 <video>, else none (thumbnail only)."""
+    extractor = (info.get("extractor_key")
+                 or info.get("extractor") or "").lower()
+    if "youtube" in extractor and info.get("id"):
+        return {"type": "youtube",
+                "embed_url": "https://www.youtube.com/embed/"
+                             f"{info['id']}?enablejsapi=1"}
+    cands = [f for f in (info.get("formats") or [])
+             if f.get("vcodec") not in (None, "none")
+             and f.get("acodec") not in (None, "none")
+             and (f.get("url") or "").startswith("http")
+             and f.get("protocol") in (None, "http", "https")
+             and f.get("ext") == "mp4"]
+    if cands:
+        under = [f for f in cands if (f.get("height") or 0) <= 720]
+        best = max(under or cands, key=lambda f: f.get("height") or 0)
+        return {"type": "video", "stream_url": best["url"]}
+    return {"type": "none"}
+
+
 # --------------------------------------------------------------------------
 # API
 # --------------------------------------------------------------------------
@@ -328,6 +402,7 @@ def api_info(req: UrlRequest):
         "duration": duration,
         "uploader": info.get("uploader"),
         "qualities": available,
+        "preview": preview_info(info),
     }
 
 
@@ -337,6 +412,10 @@ def api_download(req: DownloadRequest):
     quality = req.quality if (req.quality in QUALITIES
                                or re.fullmatch(r"\d+p", req.quality or "")) \
         else "Best"
+    try:
+        segments = validate_segments(req.segments)
+    except SegmentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     if not download_lock.acquire(blocking=False):
         raise HTTPException(
@@ -345,55 +424,93 @@ def api_download(req: DownloadRequest):
                    "Server is busy with another download, please retry shortly.")
 
     job_id, job = new_job()
-    threading.Thread(target=run_download_job, args=(job, url, quality),
+    threading.Thread(target=run_download_job,
+                     args=(job, url, quality, segments),
                      daemon=True).start()
     return {"job_id": job_id}
 
 
-def run_download_job(job, url, quality):
+def run_download_job(job, url, quality, segments):
     tmp_dir = tempfile.mkdtemp(prefix="vdl_")
     job["tmp_dir"] = tmp_dir
     try:
-        opts = base_opts()
-        # Fixed temp name — raw titles (long Bengali + hashtags) can exceed
-        # filesystem filename limits (Errno 36). The friendly title is
-        # applied later via Content-Disposition (safe_filename).
-        opts["outtmpl"] = os.path.join(tmp_dir, "video.%(ext)s")
-        opts["max_filesize"] = MAX_FILE_BYTES
-        progress_hook, pp_hook = make_hooks(job)
-        opts["progress_hooks"] = [progress_hook]
-        opts["postprocessor_hooks"] = [pp_hook]
-        if quality == "Audio MP3":
-            opts["format"] = "ba/b"
-            opts["postprocessors"] = [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "0",
-            }]
-        else:
-            opts["format"] = format_selector(quality)
-            opts["merge_output_format"] = "mp4"
+        with yt_dlp.YoutubeDL(base_opts()) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if info.get("_type") == "playlist":
+            entries = [e for e in (info.get("entries") or []) if e]
+            info = entries[0] if entries else info
+        title = info.get("title") or "video"
+        if info.get("duration") and \
+                info["duration"] > MAX_DURATION_SECONDS:
+            raise SegmentError(
+                "ভিডিওটি ৩ ঘণ্টার বেশি লম্বা, এই সার্ভারে ডাউনলোড হবে না। / "
+                "Video is longer than 3 hours; too large for this server.")
+        segments = validate_segments(
+            [{"start": s, "end": e} for s, e in segments],
+            duration=info.get("duration"))
+        units = segments or [(None, None)]
+        job["segment_total"] = len(units)
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if info.get("_type") == "playlist":
-                entries = [e for e in (info.get("entries") or []) if e]
-                info = entries[0] if entries else info
-            title = info.get("title") or "video"
+        out_files = []
+        internal = []
+        completed = 0
+        for i, (start, end) in enumerate(units, 1):
+            job.update(segment_index=i, status="downloading")
+            opts = base_opts()
+            opts["outtmpl"] = os.path.join(tmp_dir, f"video{i}.%(ext)s")
+            opts["max_filesize"] = MAX_FILE_BYTES
+            progress_hook, pp_hook = make_hooks(job, i, len(units), completed)
+            opts["progress_hooks"] = [progress_hook]
+            opts["postprocessor_hooks"] = [pp_hook]
+            if start is not None:
+                opts["download_ranges"] = download_range_func(
+                    None, [(start, end)])
+                opts["force_keyframes_at_cuts"] = True
+            if quality == "Audio MP3":
+                opts["format"] = "ba/b"
+                opts["postprocessors"] = [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "0",
+                }]
+            else:
+                opts["format"] = format_selector(quality)
+                opts["merge_output_format"] = "mp4"
 
-        files = [p for p in Path(tmp_dir).iterdir() if p.is_file()]
-        if not files:
-            raise RuntimeError("no file produced")
-        file_path = max(files, key=lambda p: p.stat().st_size)
-        ext = file_path.suffix.lstrip(".") or "mp4"
-        size = file_path.stat().st_size
-        # File stays in tmp_dir until the browser fetches /api/file/{job_id}
-        # (cleanup then, or by job TTL if never fetched).
-        job.update(status="done", percent=100.0, downloaded_bytes=size,
-                   total_bytes=size, speed=None, eta_seconds=0,
-                   filename=safe_filename(title, ext), size_bytes=size,
-                   file_path=str(file_path),
-                   media_type="audio/mpeg" if ext == "mp3" else "video/mp4")
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.extract_info(url, download=True)
+
+            files = [p for p in Path(tmp_dir).glob(f"video{i}.*")
+                     if p.is_file()]
+            if not files:
+                raise RuntimeError("no file produced")
+            file_path = max(files, key=lambda p: p.stat().st_size)
+            ext = file_path.suffix.lstrip(".") or "mp4"
+            size = file_path.stat().st_size
+            completed += size
+            name = (clip_filename(title, ext, i, start, end)
+                    if start is not None else safe_filename(title, ext))
+            out_files.append({"filename": name, "size_bytes": size,
+                              "index": i})
+            internal.append({
+                "file_path": str(file_path), "filename": name,
+                "media_type": "audio/mpeg" if ext == "mp3" else "video/mp4",
+            })
+
+        # Files stay in tmp_dir until fetched via /api/file/{job_id}/{i}
+        # (cleanup when all served, or by job TTL).
+        job.update(status="done", percent=100.0,
+                   downloaded_bytes=completed, total_bytes=completed,
+                   speed=None, eta_seconds=0, files=out_files,
+                   filename=out_files[0]["filename"],
+                   size_bytes=out_files[0]["size_bytes"],
+                   file_path=internal[0]["file_path"],
+                   media_type=internal[0]["media_type"],
+                   _files=internal, _served=set())
+    except SegmentError as exc:
+        job.update(status="error", error=str(exc),
+                   speed=None, eta_seconds=None)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     except Exception as exc:
         job.update(status="error", error=friendly_error(exc),
                    speed=None, eta_seconds=None)
@@ -403,25 +520,30 @@ def run_download_job(job, url, quality):
 
 
 @app.get("/api/file/{job_id}")
-def api_file(job_id: str):
+@app.get("/api/file/{job_id}/{index}")
+def api_file(job_id: str, index: int = 1):
     with JOBS_LOCK:
         job = JOBS.get(job_id)
-    if not job or job["status"] != "done" or not job.get("file_path") \
-            or not Path(job["file_path"]).is_file():
+    internal = (job or {}).get("_files") or []
+    if not job or job["status"] != "done" or not (1 <= index <= len(internal)) \
+            or not Path(internal[index - 1]["file_path"]).is_file():
         raise HTTPException(
             status_code=404,
             detail="ফাইল তৈরি হয়নি বা মেয়াদ শেষ / "
                    "File not ready or expired, please download again.")
+    entry = internal[index - 1]
 
     def cleanup():
-        shutil.rmtree(job.get("tmp_dir"), ignore_errors=True)
-        with JOBS_LOCK:
-            JOBS.pop(job_id, None)
+        job["_served"].add(index)
+        if len(job["_served"]) >= len(internal):
+            shutil.rmtree(job.get("tmp_dir"), ignore_errors=True)
+            with JOBS_LOCK:
+                JOBS.pop(job_id, None)
 
     return FileResponse(
-        path=job["file_path"],
-        media_type=job["media_type"],
-        filename=job["filename"],
+        path=entry["file_path"],
+        media_type=entry["media_type"],
+        filename=entry["filename"],
         background=BackgroundTask(cleanup),
     )
 
@@ -481,6 +603,27 @@ PAGE = """<!DOCTYPE html>
     border-radius: 999px; transition: width .4s ease; }
   #progressText { margin-top: 8px; font-size: 14px; color: #cbd5e1;
     line-height: 1.5; }
+  #playerWrap { display: none; margin-top: 18px; }
+  #playerWrap iframe, #playerWrap video { width: 100%; aspect-ratio: 16/9;
+    border: 0; border-radius: 12px; background: #000; }
+  #previewNote { color: #94a3b8; font-size: 13px; margin-top: 6px; }
+  #segmentBox { margin-top: 18px; border-top: 1px solid #334155;
+    padding-top: 6px; }
+  .segRow { display: flex; gap: 8px; margin-top: 8px; }
+  .segRow input { flex: 1; }
+  .smallBtn { width: auto; margin-top: 0; padding: 12px 10px;
+    font-size: 13px; background: #334155; color: #e2e8f0; white-space: nowrap; }
+  #addSegBtn { background: #334155; color: #e2e8f0; }
+  #segmentList { list-style: none; padding: 0; margin: 12px 0 0; }
+  #segmentList li { display: flex; justify-content: space-between;
+    align-items: center; background: #0f172a; border: 1px solid #334155;
+    border-radius: 10px; padding: 10px 12px; margin-top: 8px; font-size: 14px; }
+  #segmentList button { width: auto; margin: 0; padding: 4px 10px;
+    background: transparent; color: #f87171; font-size: 16px; }
+  .hint { color: #94a3b8; font-size: 13px; margin-top: 8px; }
+  #clipLinks a { display: block; margin-top: 10px; padding: 12px;
+    background: #14532d; color: #bbf7d0; border-radius: 10px;
+    text-decoration: none; font-size: 14px; word-break: break-all; }
   .foot { color: #64748b; font-size: 12px; margin-top: 22px;
           text-align: center; }
 </style>
@@ -496,12 +639,40 @@ PAGE = """<!DOCTYPE html>
          autocomplete="off">
   <button id="fetchBtn" onclick="fetchInfo()">🔍 ভিডিও খুঁজুন / Fetch</button>
 
+  <div id="playerWrap">
+    <iframe id="ytPlayer" allowfullscreen
+      allow="accelerometer; autoplay; encrypted-media; picture-in-picture">
+    </iframe>
+    <video id="htmlPlayer" controls playsinline style="display:none"></video>
+    <div id="previewNote"></div>
+  </div>
   <div id="preview">
     <img id="thumb" alt="">
     <div id="title"></div>
     <div id="meta"></div>
     <label for="quality">কোয়ালিটি / Quality</label>
     <select id="quality"></select>
+    <div id="segmentBox">
+      <label>✂️ অংশ কেটে ডাউনলোড / Download clips (optional)</label>
+      <div class="segRow">
+        <input type="text" id="segStart" placeholder="শুরু / Start 0:05">
+        <button type="button" class="smallBtn"
+          onclick="setFromPlayer('segStart')">
+          বর্তমান সময় বসাও / Set from player</button>
+      </div>
+      <div class="segRow">
+        <input type="text" id="segEnd" placeholder="শেষ / End 0:15">
+        <button type="button" class="smallBtn"
+          onclick="setFromPlayer('segEnd')">
+          বর্তমান সময় বসাও / Set from player</button>
+      </div>
+      <button type="button" id="addSegBtn" onclick="addSegment()">
+        ➕ অংশ যোগ করুন / Add segment</button>
+      <ul id="segmentList"></ul>
+      <div class="hint">কোনো অংশ যোগ না করলে পুরো ভিডিও নামবে /
+        No segments = full video. প্রতিটি অংশ আলাদা ফাইল হবে /
+        Each segment becomes its own file.</div>
+    </div>
     <button id="downloadBtn" onclick="downloadVideo()">
       ⬇️ ডাউনলোড করুন / Download</button>
     <div id="saveLoc" style="margin-top:12px;font-size:13px;color:#94a3b8;">
@@ -514,6 +685,7 @@ PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
+  <div id="clipLinks"></div>
   <div class="spinner" id="spinner"></div>
   <div id="status"></div>
   <div class="foot">শুধু নিজের অধিকার আছে এমন ভিডিও ডাউনলোড করুন।<br>
@@ -555,6 +727,10 @@ function showProgress(p) {
     : Math.max(0, Math.min(100, p.percent));
   $("progressBar").style.width = (pct == null ? 5 : pct) + "%";
   let txt;
+  const segPrefix = p.segment_total > 1
+    ? "অংশ " + p.segment_index + "/" + p.segment_total +
+      " / Segment " + p.segment_index + "/" + p.segment_total + " • "
+    : "";
   if (p.status === "starting") {
     txt = "শুরু হচ্ছে… / Starting…";
   } else if (p.status === "merging") {
@@ -569,7 +745,7 @@ function showProgress(p) {
     const eta = fmtETA(p.eta_seconds);
     if (eta) txt += " • বাকি / ETA " + eta;
   }
-  $("progressText").textContent = txt;
+  $("progressText").textContent = segPrefix + txt;
 }
 async function pollJob(jobId) {
   while (true) {
@@ -581,6 +757,116 @@ async function pollJob(jobId) {
     if (p.status === "error") throw new Error(p.error || "Download failed");
     await new Promise(res => setTimeout(res, 500));
   }
+}
+let segments = [];
+let videoDuration = null;
+let playerType = null;
+let ytPlayer = null;
+let ytApiReady = false;
+function onYouTubeIframeAPIReady() { ytApiReady = true; }
+function parseTime(str) {
+  str = (str || "").trim();
+  if (!str) return null;
+  if (/^\\d+(\\.\\d+)?$/.test(str)) return parseFloat(str);
+  const parts = str.split(":").map(Number);
+  if (parts.some(isNaN) || parts.length > 3) return null;
+  return parts.reduce((acc, p) => acc * 60 + p, 0);
+}
+function fmtTime(sec) {
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60),
+        s = sec % 60;
+  const mm = h ? String(m).padStart(2, "0") : m;
+  return (h ? h + ":" : "") + mm + ":" + String(s).padStart(2, "0");
+}
+function setupPreview(preview) {
+  playerType = preview ? preview.type : "none";
+  const wrap = $("playerWrap"), yt = $("ytPlayer"), hv = $("htmlPlayer");
+  ytPlayer = null;
+  if (playerType === "youtube") {
+    wrap.style.display = "block";
+    hv.style.display = "none"; hv.removeAttribute("src");
+    yt.style.display = "block";
+    yt.src = preview.embed_url;
+    $("thumb").style.display = "none";
+    $("previewNote").textContent = "";
+    const make = () => { try { ytPlayer = new YT.Player("ytPlayer"); }
+                         catch (e) {} };
+    if (ytApiReady && window.YT) make();
+    else {
+      const t = setInterval(() => {
+        if (ytApiReady && window.YT) { clearInterval(t); make(); }
+      }, 300);
+      setTimeout(() => clearInterval(t), 10000);
+    }
+  } else if (playerType === "video") {
+    wrap.style.display = "block";
+    yt.style.display = "none"; yt.removeAttribute("src");
+    hv.style.display = "block";
+    hv.src = preview.stream_url;
+    $("thumb").style.display = "none";
+    $("previewNote").textContent = "";
+  } else {
+    wrap.style.display = "block";
+    yt.style.display = "none"; hv.style.display = "none";
+    $("previewNote").textContent =
+      "এই সাইটের preview পাওয়া যাচ্ছে না, সময় হাতে লিখুন। / " +
+      "No preview for this site — type the times manually.";
+  }
+}
+function playerTime() {
+  if (playerType === "video") return $("htmlPlayer").currentTime;
+  if (playerType === "youtube" && ytPlayer && ytPlayer.getCurrentTime)
+    return ytPlayer.getCurrentTime();
+  return null;
+}
+function setFromPlayer(inputId) {
+  const t = playerTime();
+  if (t == null || isNaN(t)) {
+    setStatus("Player থেকে সময় পাওয়া যাচ্ছে না, হাতে লিখুন। / " +
+              "Could not read player time — type it manually.", "error");
+    return;
+  }
+  $(inputId).value = fmtTime(t);
+}
+function renderSegments() {
+  const ul = $("segmentList");
+  ul.innerHTML = "";
+  segments.forEach((s, i) => {
+    const li = document.createElement("li");
+    const span = document.createElement("span");
+    span.textContent = "✂️ অংশ " + (i + 1) + " / Clip " + (i + 1) + ": " +
+      fmtTime(s.start) + " → " + fmtTime(s.end) +
+      " (" + fmtTime(s.end - s.start) + ")";
+    const btn = document.createElement("button");
+    btn.textContent = "✕";
+    btn.onclick = () => { segments.splice(i, 1); renderSegments(); };
+    li.appendChild(span); li.appendChild(btn);
+    ul.appendChild(li);
+  });
+}
+function addSegment() {
+  const start = parseTime($("segStart").value);
+  const end = parseTime($("segEnd").value);
+  if (start == null || end == null) {
+    setStatus("সময় ঠিকমতো দিন, যেমন 1:30 / Enter times like 1:30", "error");
+    return;
+  }
+  if (end <= start) {
+    setStatus("শেষের সময় শুরুর চেয়ে বড় হতে হবে / " +
+              "End time must be after start time", "error");
+    return;
+  }
+  if (videoDuration && end > videoDuration + 1) {
+    setStatus("শেষের সময় ভিডিওর দৈর্ঘ্যের চেয়ে বেশি / " +
+              "End time is beyond the video duration", "error");
+    return;
+  }
+  segments.push({start, end});
+  renderSegments();
+  $("segStart").value = ""; $("segEnd").value = "";
+  setStatus("অংশ যোগ হয়েছে / Segment added: " +
+            fmtTime(start) + " → " + fmtTime(end), "ok");
 }
 async function fetchInfo() {
   const url = $("url").value.trim();
@@ -603,6 +889,9 @@ async function fetchInfo() {
       const o = document.createElement("option");
       o.value = x.value; o.textContent = x.label; q.appendChild(o);
     });
+    videoDuration = data.duration || null;
+    segments = []; renderSegments();
+    setupPreview(data.preview);
     $("preview").style.display = "block";
     setStatus("কোয়ালিটি বেছে ডাউনলোড করুন / Pick a quality and download.", "ok");
   } catch (e) {
@@ -615,17 +904,32 @@ async function downloadVideo() {
   const quality = $("quality").value;
   busy(true, false);
   setStatus("");
+  $("clipLinks").innerHTML = "";
   $("progressWrap").style.display = "block";
   $("progressBar").style.width = "0%";
   $("progressText").textContent = "শুরু হচ্ছে… / Starting…";
   try {
     const r = await fetch("/api/download", {
       method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({url, quality})
+      body: JSON.stringify({url, quality, segments})
     });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.detail || "Download failed");
     const p = await pollJob(data.job_id);
+    if (segments.length) {
+      const box = $("clipLinks");
+      (p.files || []).forEach(f => {
+        const a = document.createElement("a");
+        a.href = "/api/file/" + data.job_id + "/" + f.index;
+        a.download = f.filename;
+        a.textContent = "⬇️ " + f.filename + " (" +
+          fmtMB(f.size_bytes) + " MB)";
+        box.appendChild(a);
+      });
+      setStatus("✅ তৈরি! প্রতিটি অংশের link-এ click করে নামান। / " +
+                "Ready — click each clip link to download.", "ok");
+      return;
+    }
     $("progressText").textContent =
       "📤 ফাইল পাঠানো হচ্ছে… / Sending file to your browser…";
     const fr = await fetch("/api/file/" + data.job_id);
@@ -635,7 +939,7 @@ async function downloadVideo() {
     }
     const blob = await fr.blob();
     const disp = fr.headers.get("Content-Disposition") || "";
-    const m = disp.match(/filename\*=UTF-8''([^;]+)/) ||
+    const m = disp.match(/filename\\*=UTF-8''([^;]+)/) ||
               disp.match(/filename="?([^";]+)"?/);
     const name = m ? decodeURIComponent(m[1]) : (p.filename || "video.mp4");
     const a = document.createElement("a");
@@ -652,6 +956,7 @@ $("url").addEventListener("keydown", e => {
   if (e.key === "Enter") fetchInfo();
 });
 </script>
+<script src="https://www.youtube.com/iframe_api"></script>
 </body>
 </html>
 """
