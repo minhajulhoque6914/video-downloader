@@ -83,7 +83,10 @@ def friendly_error(exc: Exception) -> str:
     if "timed out" in low or "network" in low or "unable to download" in low:
         return ("নেটওয়ার্ক সমস্যা, আবার চেষ্টা করুন। / "
                 "Network problem, please retry.")
-    return f"ডাউনলোড ব্যর্থ / Download failed: {text[:300]}"
+    # Never dump raw yt-dlp errors/paths to the user; log detail server-side.
+    print(f"[error] {text[:2000]}", flush=True)
+    return ("ডাউনলোড ব্যর্থ, লিংকটি ঠিক আছে কিনা দেখে আবার চেষ্টা করুন। / "
+            "Download failed; check the link and try again.")
 
 
 def base_opts() -> dict:
@@ -106,8 +109,11 @@ def base_opts() -> dict:
 
 
 def safe_filename(title: str, ext: str) -> str:
-    name = re.sub(r'[\\/:*?"<>|]+', " ", title or "video").strip()
-    name = re.sub(r"\s+", " ", name)[:120] or "video"
+    # Strip path separators, filesystem-hostile chars and control chars,
+    # then truncate (~80 chars keeps even 3-byte Bengali well under the
+    # 255-byte filename limit).
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', " ", title or "video")
+    name = re.sub(r"\s+", " ", name).strip(" .")[:80].strip(" .") or "video"
     return f"{name}.{ext}"
 
 
@@ -169,7 +175,10 @@ def api_download(req: DownloadRequest):
     tmp_dir = tempfile.mkdtemp(prefix="vdl_")
     try:
         opts = base_opts()
-        opts["outtmpl"] = os.path.join(tmp_dir, "%(title)s.%(ext)s")
+        # Fixed temp name — raw titles (long Bengali + hashtags) can exceed
+        # filesystem filename limits (Errno 36). The friendly title is
+        # applied later via Content-Disposition (safe_filename).
+        opts["outtmpl"] = os.path.join(tmp_dir, "video.%(ext)s")
         opts["max_filesize"] = MAX_FILE_BYTES
         if quality == "Audio MP3":
             opts["format"] = "ba/b"
