@@ -8,7 +8,10 @@ yt-dlp supports, pick a quality, download. No install needed for users.
 Run:  uvicorn app:app --host 0.0.0.0 --port $PORT   (default 7860)
 """
 
+import json
 import os
+import subprocess
+import urllib.request
 import re
 import shutil
 import tempfile
@@ -21,7 +24,9 @@ from urllib.parse import urlparse
 import yt_dlp
 from yt_dlp.utils import download_range_func
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import (FileResponse, HTMLResponse,
+                               JSONResponse, Response)
+from urllib.parse import quote
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
@@ -161,6 +166,14 @@ class DownloadRequest(BaseModel):
     url: str
     quality: str = "Best"
     segments: list = []
+    vertical: bool = False
+    output_format: str = "mp4"
+    subtitle_lang: str = ""
+    embed_subtitles: bool = False
+    embed_metadata: bool = True
+    make_gif: bool = False
+    gif_fps: int = 12
+    gif_width: int = 480
 
 
 # --------------------------------------------------------------------------
@@ -361,12 +374,192 @@ def preview_info(info):
 
 
 # --------------------------------------------------------------------------
+# Feature helpers: subtitles, chapters, thumbnail, transcript, ffmpeg FX
+# --------------------------------------------------------------------------
+
+def subtitle_options(info):
+    out, seen = [], set()
+    for auto, tracks in ((False, info.get("subtitles") or {}),
+                         (True, info.get("automatic_captions") or {})):
+        for code, fmts in tracks.items():
+            if code in seen or code == "live_chat":
+                continue
+            seen.add(code)
+            name = (fmts[0].get("name") if fmts else None) or code
+            out.append({"code": code,
+                        "name": name + (" (auto)" if auto else ""),
+                        "auto": auto})
+    # Bengali/English first, then alphabetical
+    out.sort(key=lambda s: (0 if s["code"].startswith("bn") else
+                            1 if s["code"].startswith("en") else 2,
+                            s["code"]))
+    return out
+
+
+def best_thumbnail(info):
+    thumbs = [t for t in (info.get("thumbnails") or []) if t.get("url")]
+    if thumbs:
+        return max(thumbs, key=lambda t: t.get("width") or 0)["url"]
+    return info.get("thumbnail")
+
+
+def chapter_list(info):
+    return [{"title": c.get("title") or "",
+             "start": c.get("start_time") or 0,
+             "end": c.get("end_time") or 0}
+            for c in (info.get("chapters") or [])]
+
+
+def is_playlist_url(url):
+    parsed = urlparse(url)
+    q = parsed.query
+    return ("/playlist" in parsed.path
+            or ("list=" in q and "v=" not in q))
+
+
+def playlist_payload(url):
+    opts = base_opts()
+    opts["extract_flat"] = "in_playlist"
+    opts["skip_download"] = True
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    entries = []
+    for e in (info.get("entries") or []):
+        if not e:
+            continue
+        eurl = e.get("url") or e.get("webpage_url") or ""
+        if not eurl.startswith("http") and e.get("id"):
+            eurl = f"https://www.youtube.com/watch?v={e['id']}"
+        if not eurl.startswith("http"):
+            continue
+        entries.append({"title": e.get("title") or "(untitled)",
+                        "duration": e.get("duration"),
+                        "url": eurl,
+                        "thumbnail": e.get("thumbnail")})
+    return {"is_playlist": True,
+            "title": info.get("title") or "Playlist",
+            "count": len(entries),
+            "entries": entries[:100]}
+
+
+def fetch_bytes(url):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0 (VideoDownloader)"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read(), resp.headers.get("Content-Type", "")
+
+
+def extract_transcript(info, lang=None):
+    """Plain-text transcript from subtitles (bn/en preferred)."""
+    manual = info.get("subtitles") or {}
+    auto = info.get("automatic_captions") or {}
+    prefs = [lang] if lang else []
+    prefs += ["bn", "en", "bn-orig", "en-orig"]
+    chosen = None
+    for code in prefs:
+        if code and code in manual:
+            chosen = (code, manual[code]); break
+    if not chosen:
+        for code in prefs:
+            if code and code in auto:
+                chosen = (code, auto[code]); break
+    if not chosen and manual:
+        code = next(iter(manual)); chosen = (code, manual[code])
+    if not chosen and auto:
+        code = next(iter(auto)); chosen = (code, auto[code])
+    if not chosen:
+        return None, None
+    code, fmts = chosen
+    fmt = None
+    for ext in ("json3", "vtt", "srt", "srv3", "ttml"):
+        fmt = next((f for f in fmts if f.get("ext") == ext and f.get("url")),
+                   None)
+        if fmt:
+            break
+    if not fmt:
+        fmt = next((f for f in fmts if f.get("url")), None)
+    if not fmt:
+        return code, None
+    raw, _ = fetch_bytes(fmt["url"])
+    text = raw.decode("utf-8", "replace")
+    if text.lstrip().startswith("#EXTM3U"):
+        # HLS subtitle playlist (e.g. TED): fetch the .vtt chunks.
+        from urllib.parse import urljoin
+        chunks = []
+        for line in text.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                try:
+                    craw, _ = fetch_bytes(urljoin(fmt["url"], line))
+                    chunks.append(craw.decode("utf-8", "replace"))
+                except Exception:
+                    pass
+            if len(chunks) >= 300:
+                break
+        text = "\n".join(chunks)
+    lines = []
+    if fmt.get("ext") == "json3":
+        try:
+            data = json.loads(text)
+            for ev in data.get("events", []):
+                seg = "".join(s.get("utf8", "")
+                              for s in ev.get("segs", [])).strip()
+                if seg:
+                    lines.append(seg)
+        except ValueError:
+            pass
+    if not lines:  # vtt / srt / srv3: strip timestamps and tags
+        for line in text.splitlines():
+            line = line.strip()
+            if (not line or "-->" in line or line.isdigit()
+                    or line.startswith(("WEBVTT", "Kind:", "Language:"))):
+                continue
+            line = re.sub(r"<[^>]+>", "", line).strip()
+            if line and (not lines or lines[-1] != line):
+                lines.append(line)
+    return code, "\n".join(lines)
+
+
+def run_ffmpeg(args):
+    result = subprocess.run(args, capture_output=True, text=True,
+                            timeout=1800)
+    if result.returncode != 0:
+        print(f"[ffmpeg] {result.stderr[-1500:]}", flush=True)
+        raise RuntimeError("ffmpeg failed")
+
+
+def make_vertical(ffmpeg, src, dst):
+    """1080x1920 (9:16) with blurred background fill."""
+    vf = ("split[a][b];"
+          "[a]scale=1080:1920:force_original_aspect_ratio=increase,"
+          "crop=1080:1920,gblur=sigma=50[bg];"
+          "[b]scale=1080:-2[fg];"
+          "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
+    run_ffmpeg([ffmpeg, "-y", "-i", str(src), "-filter_complex", vf,
+                "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+                "-c:a", "aac", "-b:a", "160k", str(dst)])
+
+
+def make_gif(ffmpeg, src, dst, fps, width):
+    vf = (f"fps={fps},scale={width}:-1:flags=lanczos,split[a][b];"
+          "[a]palettegen[p];[b][p]paletteuse")
+    run_ffmpeg([ffmpeg, "-y", "-i", str(src), "-filter_complex", vf,
+                str(dst)])
+
+
+# --------------------------------------------------------------------------
 # API
 # --------------------------------------------------------------------------
 
 @app.post("/api/info")
 def api_info(req: UrlRequest):
     url = validate_url(req.url)
+    if is_playlist_url(url):
+        try:
+            return playlist_payload(url)
+        except Exception as exc:
+            raise HTTPException(status_code=400,
+                                detail=friendly_error(exc))
     opts = base_opts()
     opts["skip_download"] = True
     try:
@@ -403,6 +596,9 @@ def api_info(req: UrlRequest):
         "uploader": info.get("uploader"),
         "qualities": available,
         "preview": preview_info(info),
+        "subtitles": subtitle_options(info),
+        "chapters": chapter_list(info),
+        "thumbnail_best": best_thumbnail(info),
     }
 
 
@@ -425,12 +621,12 @@ def api_download(req: DownloadRequest):
 
     job_id, job = new_job()
     threading.Thread(target=run_download_job,
-                     args=(job, url, quality, segments),
+                     args=(job, url, quality, segments, req),
                      daemon=True).start()
     return {"job_id": job_id}
 
 
-def run_download_job(job, url, quality, segments):
+def run_download_job(job, url, quality, segments, req):
     tmp_dir = tempfile.mkdtemp(prefix="vdl_")
     job["tmp_dir"] = tmp_dir
     try:
@@ -448,8 +644,11 @@ def run_download_job(job, url, quality, segments):
         segments = validate_segments(
             [{"start": s, "end": e} for s, e in segments],
             duration=info.get("duration"))
+        if req.make_gif and not segments:
+            segments = [(0, min(10, info.get("duration") or 10))]
         units = segments or [(None, None)]
         job["segment_total"] = len(units)
+        ffmpeg = shutil.which("ffmpeg")
 
         out_files = []
         internal = []
@@ -466,39 +665,88 @@ def run_download_job(job, url, quality, segments):
                 opts["download_ranges"] = download_range_func(
                     None, [(start, end)])
                 opts["force_keyframes_at_cuts"] = True
+            postprocessors = []
+            if req.subtitle_lang:
+                opts["writesubtitles"] = True
+                opts["writeautomaticsub"] = True
+                opts["subtitleslangs"] = [req.subtitle_lang]
+                opts["subtitlesformat"] = "srt/best"
+                postprocessors.append(
+                    {"key": "FFmpegSubtitlesConvertor", "format": "srt"})
             if quality == "Audio MP3":
                 opts["format"] = "ba/b"
-                opts["postprocessors"] = [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "0",
-                }]
+                opts["writethumbnail"] = True
+                postprocessors += [
+                    {"key": "FFmpegExtractAudio",
+                     "preferredcodec": "mp3", "preferredquality": "0"},
+                    {"key": "FFmpegThumbnailsConvertor", "format": "jpg"},
+                    {"key": "FFmpegMetadata"},
+                    {"key": "EmbedThumbnail"},
+                ]
             else:
                 opts["format"] = format_selector(quality)
-                opts["merge_output_format"] = "mp4"
+                opts["merge_output_format"] = (
+                    "mkv" if req.output_format == "mkv" else "mp4")
+                if req.embed_subtitles and req.subtitle_lang:
+                    postprocessors.append({"key": "FFmpegEmbedSubtitle"})
+                if req.embed_metadata:
+                    postprocessors.append({"key": "FFmpegMetadata"})
+            if postprocessors:
+                opts["postprocessors"] = postprocessors
 
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.extract_info(url, download=True)
 
-            files = [p for p in Path(tmp_dir).glob(f"video{i}.*")
-                     if p.is_file()]
-            if not files:
+            produced = [p for p in Path(tmp_dir).glob(f"video{i}.*")
+                        if p.is_file()]
+            mains = [p for p in produced
+                     if p.suffix.lower() not in
+                     (".srt", ".jpg", ".jpeg", ".png", ".webp")]
+            if not mains:
                 raise RuntimeError("no file produced")
-            file_path = max(files, key=lambda p: p.stat().st_size)
+            file_path = max(mains, key=lambda p: p.stat().st_size)
             ext = file_path.suffix.lstrip(".") or "mp4"
+
+            if quality != "Audio MP3" and (req.vertical or req.make_gif):
+                if not ffmpeg:
+                    raise RuntimeError("ffmpeg not found")
+                job.update(status="merging")
+                if req.vertical:
+                    vpath = Path(tmp_dir) / f"video{i}_vertical.mp4"
+                    make_vertical(ffmpeg, file_path, vpath)
+                    file_path, ext = vpath, "mp4"
+                if req.make_gif:
+                    gpath = Path(tmp_dir) / f"video{i}.gif"
+                    make_gif(ffmpeg, file_path, gpath,
+                             max(1, min(30, req.gif_fps or 12)),
+                             max(120, min(1080, req.gif_width or 480)))
+                    file_path, ext = gpath, "gif"
+
+            suffix = ""
+            if req.vertical and quality != "Audio MP3" and not req.make_gif:
+                suffix += "_vertical"
+            name = (clip_filename(title + suffix, ext, i, start, end)
+                    if start is not None
+                    else safe_filename(title + suffix, ext))
             size = file_path.stat().st_size
             completed += size
-            name = (clip_filename(title, ext, i, start, end)
-                    if start is not None else safe_filename(title, ext))
+            media = {"mp3": "audio/mpeg", "gif": "image/gif",
+                     "mkv": "video/x-matroska"}.get(ext, "video/mp4")
             out_files.append({"filename": name, "size_bytes": size,
-                              "index": i})
-            internal.append({
-                "file_path": str(file_path), "filename": name,
-                "media_type": "audio/mpeg" if ext == "mp3" else "video/mp4",
-            })
+                              "index": len(out_files) + 1})
+            internal.append({"file_path": str(file_path), "filename": name,
+                             "media_type": media})
+            for sub in produced:
+                if sub.suffix.lower() == ".srt" and sub.exists():
+                    sname = f"{Path(name).stem}.{req.subtitle_lang}.srt"
+                    out_files.append(
+                        {"filename": sname,
+                         "size_bytes": sub.stat().st_size,
+                         "index": len(out_files) + 1})
+                    internal.append({"file_path": str(sub),
+                                     "filename": sname,
+                                     "media_type": "text/plain"})
 
-        # Files stay in tmp_dir until fetched via /api/file/{job_id}/{i}
-        # (cleanup when all served, or by job TTL).
         job.update(status="done", percent=100.0,
                    downloaded_bytes=completed, total_bytes=completed,
                    speed=None, eta_seconds=0, files=out_files,
@@ -554,6 +802,78 @@ def health():
 
 
 
+@app.post("/api/thumbnail")
+def api_thumbnail(req: UrlRequest):
+    url = validate_url(req.url)
+    try:
+        with yt_dlp.YoutubeDL(base_opts()) as ydl:
+            info = ydl.extract_info(url, download=False)
+        thumb = best_thumbnail(info)
+        if not thumb:
+            raise SegmentError("Thumbnail পাওয়া যায়নি / No thumbnail found")
+        data, ctype = fetch_bytes(thumb)
+    except SegmentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=friendly_error(exc))
+    ext = "png" if "png" in ctype else "webp" if "webp" in ctype else "jpg"
+    name = safe_filename((info.get("title") or "video") + "_thumbnail", ext)
+    return Response(
+        content=data,
+        media_type=ctype or "image/jpeg",
+        headers={"Content-Disposition":
+                 f"attachment; filename*=utf-8''{quote(name)}"})
+
+
+@app.post("/api/transcript")
+def api_transcript(req: UrlRequest):
+    url = validate_url(req.url)
+    try:
+        with yt_dlp.YoutubeDL(base_opts()) as ydl:
+            info = ydl.extract_info(url, download=False)
+        lang, text = extract_transcript(info)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=friendly_error(exc))
+    if not text:
+        raise HTTPException(
+            status_code=400,
+            detail="এই ভিডিওতে subtitle/transcript নেই। / "
+                   "No subtitles/transcript available for this video.")
+    return {"title": info.get("title"), "lang": lang, "text": text}
+@app.get("/manifest.webmanifest")
+def manifest():
+    return JSONResponse({
+        "name": "Video Downloader",
+        "short_name": "Downloader",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0f172a",
+        "theme_color": "#0f172a",
+        "icons": [{"src": "/icon.svg", "sizes": "any",
+                   "type": "image/svg+xml", "purpose": "any"}],
+    })
+
+
+@app.get("/icon.svg")
+def icon():
+    svg = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+           "<rect width='100' height='100' rx='20' fill='#2563eb'/>"
+           "<text x='50' y='68' font-size='52' text-anchor='middle'>"
+           "🎬</text></svg>")
+    return Response(content=svg, media_type="image/svg+xml")
+
+
+@app.get("/sw.js")
+def service_worker():
+    js = ("self.addEventListener('fetch',e=>{"
+          "if(e.request.method==='GET'&&"
+          "new URL(e.request.url).pathname==='/')"
+          "e.respondWith(fetch(e.request).catch(()=>caches.match('/')))});"
+          "self.addEventListener('install',e=>{e.waitUntil("
+          "caches.open('vdl-v1').then(c=>c.add('/')))});")
+    return Response(content=js, media_type="application/javascript")
+
+
 # --------------------------------------------------------------------------
 # Frontend (single page, Bengali + English, mobile-friendly)
 # --------------------------------------------------------------------------
@@ -563,6 +883,8 @@ PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0f172a">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>Video Downloader — ভিডিও ডাউনলোডার</title>
 <style>
   * { box-sizing: border-box; }
@@ -624,13 +946,68 @@ PAGE = """<!DOCTYPE html>
   #clipLinks a { display: block; margin-top: 10px; padding: 12px;
     background: #14532d; color: #bbf7d0; border-radius: 10px;
     text-decoration: none; font-size: 14px; word-break: break-all; }
+  textarea { width: 100%; padding: 12px; font-size: 15px;
+    border-radius: 10px; border: 1px solid #334155;
+    background: #0f172a; color: #e2e8f0; min-height: 84px; }
+  details { margin-top: 18px; border-top: 1px solid #334155;
+    padding-top: 12px; }
+  summary { cursor: pointer; font-weight: 600; font-size: 15px; }
+  .optRow { display: flex; align-items: center; gap: 10px;
+    margin-top: 12px; font-size: 14px; }
+  .optRow input[type=checkbox] { width: 20px; height: 20px; }
+  .optRow input[type=number] { width: 80px; padding: 8px;
+    border-radius: 8px; border: 1px solid #334155;
+    background: #0f172a; color: #e2e8f0; }
+  .optRow select { width: auto; flex: 1; }
+  #themeBtn { width: auto; margin: 0; padding: 8px 14px; font-size: 14px;
+    background: #334155; color: #e2e8f0; }
+  .headRow { display: flex; justify-content: space-between;
+    align-items: center; gap: 10px; }
+  #playlistEntries, #queueList, #historyList { list-style: none;
+    padding: 0; margin: 12px 0 0; max-height: 320px; overflow-y: auto; }
+  #playlistEntries li, #queueList li, #historyList li {
+    background: #0f172a; border: 1px solid #334155; border-radius: 10px;
+    padding: 10px 12px; margin-top: 8px; font-size: 14px;
+    line-height: 1.5; word-break: break-word; }
+  #playlistEntries label { display: flex; gap: 10px; margin: 0;
+    align-items: flex-start; cursor: pointer; }
+  #playlistEntries input { width: 20px; height: 20px; flex-shrink: 0; }
+  #transcriptText { white-space: pre-wrap; word-break: break-word;
+    background: #0f172a; border: 1px solid #334155; border-radius: 10px;
+    padding: 14px; max-height: 360px; overflow-y: auto; font-size: 14px;
+    line-height: 1.7; }
+  #filenamePreview { color: #94a3b8; font-size: 13px; margin-top: 10px;
+    word-break: break-all; }
+  .chapterBtn { width: auto; margin: 6px 6px 0 0; padding: 8px 12px;
+    font-size: 13px; background: #334155; color: #e2e8f0; }
+  body.light { background: #f1f5f9; color: #0f172a; }
+  body.light .card { background: #ffffff;
+    box-shadow: 0 10px 40px rgba(15,23,42,.12); }
+  body.light input[type=text], body.light select, body.light textarea,
+  body.light .optRow input[type=number] { background: #ffffff;
+    color: #0f172a; border-color: #cbd5e1; }
+  body.light .sub, body.light #meta, body.light .hint,
+  body.light #previewNote, body.light #filenamePreview,
+  body.light #saveLoc { color: #64748b; }
+  body.light #segmentList li, body.light #playlistEntries li,
+  body.light #queueList li, body.light #historyList li,
+  body.light #transcriptText { background: #f8fafc;
+    border-color: #e2e8f0; }
+  body.light details, body.light #segmentBox { border-color: #e2e8f0; }
+  body.light #fetchBtn, body.light #addSegBtn, body.light .smallBtn,
+  body.light #themeBtn, body.light .chapterBtn { background: #e2e8f0;
+    color: #0f172a; }
+  body.light #progressBarOuter { background: #e2e8f0;
+    border-color: #cbd5e1; }
+  body.light #progressText { color: #334155; }
   .foot { color: #64748b; font-size: 12px; margin-top: 22px;
           text-align: center; }
 </style>
 </head>
 <body>
 <div class="card">
-  <h1>🎬 Video Downloader</h1>
+  <div class="headRow"><h1>🎬 Video Downloader</h1>
+    <button type="button" id="themeBtn" onclick="toggleTheme()">☀️ Light</button></div>
   <div class="sub">ভিডিও ডাউনলোডার — YouTube, Facebook, Instagram,
     TikTok, X সহ প্রায় সব সাইট থেকে ডাউনলোড করুন। Install লাগবে না।</div>
 
@@ -638,6 +1015,18 @@ PAGE = """<!DOCTYPE html>
   <input type="text" id="url" placeholder="https://www.youtube.com/watch?v=..."
          autocomplete="off">
   <button id="fetchBtn" onclick="fetchInfo()">🔍 ভিডিও খুঁজুন / Fetch</button>
+
+  <div id="playlistBox" style="display:none">
+    <div id="playlistTitle" style="margin-top:18px;font-weight:600"></div>
+    <label for="playlistQuality">কোয়ালিটি / Quality</label>
+    <select id="playlistQuality">
+      <option>Best</option><option>1080p</option><option>720p</option>
+      <option>480p</option><option>360p</option><option>Audio MP3</option>
+    </select>
+    <ul id="playlistEntries"></ul>
+    <button id="playlistBtn" onclick="downloadPlaylist()">
+      ⬇️ নির্বাচিতগুলো নামান / Download selected</button>
+  </div>
 
   <div id="playerWrap">
     <iframe id="ytPlayer" allowfullscreen
@@ -651,7 +1040,59 @@ PAGE = """<!DOCTYPE html>
     <div id="title"></div>
     <div id="meta"></div>
     <label for="quality">কোয়ালিটি / Quality</label>
-    <select id="quality"></select>
+    <select id="quality" onchange="updateFilenamePreview()"></select>
+    <details id="advancedBox">
+      <summary>⚙️ বাড়তি অপশন / More options</summary>
+      <div class="optRow">
+        <input type="checkbox" id="optVertical"
+               onchange="updateFilenamePreview()">
+        <label for="optVertical" style="margin:0">
+          📱 Reel/Shorts 9:16 vertical (1080×1920, blurred background)
+        </label>
+      </div>
+      <div class="optRow">
+        <input type="checkbox" id="optGif" onchange="updateFilenamePreview()">
+        <label for="optGif" style="margin:0">🎞️ GIF বানান / Make GIF</label>
+        <label style="margin:0">fps</label>
+        <input type="number" id="gifFps" value="12" min="1" max="30">
+        <label style="margin:0">width</label>
+        <input type="number" id="gifWidth" value="480" min="120" max="1080">
+      </div>
+      <div class="hint">GIF: অংশ বেছে দিলে সেই অংশ, না হলে প্রথম ১০ সেকেন্ড /
+        GIF uses your segment, or the first 10 seconds.</div>
+      <div class="optRow">
+        <label for="optFormat" style="margin:0">Format</label>
+        <select id="optFormat" onchange="updateFilenamePreview()">
+          <option value="mp4">MP4</option>
+          <option value="mkv">MKV</option>
+        </select>
+      </div>
+      <div class="optRow">
+        <label for="subtitleLang" style="margin:0">
+          Subtitle (.srt)</label>
+        <select id="subtitleLang">
+          <option value="">নেই / None</option>
+        </select>
+      </div>
+      <div class="optRow">
+        <input type="checkbox" id="optEmbedSubs">
+        <label for="optEmbedSubs" style="margin:0">
+          Subtitle ভিডিওতে embed করুন / Embed subtitles in video</label>
+      </div>
+      <div class="optRow">
+        <input type="checkbox" id="optMetadata" checked>
+        <label for="optMetadata" style="margin:0">
+          Title/artist metadata embed করুন (MP3-তে cover art-ও) /
+          Embed metadata (MP3 gets cover art too)</label>
+      </div>
+      <button type="button" id="thumbBtn" onclick="downloadThumbnail()"
+        style="background:#334155;color:#e2e8f0">
+        🖼️ HD Thumbnail নামান / Download thumbnail</button>
+      <button type="button" id="transcriptBtn" onclick="fetchTranscript()"
+        style="background:#334155;color:#e2e8f0">
+        📝 Transcript দেখুন / Get transcript</button>
+      <div id="filenamePreview"></div>
+    </details>
     <div id="segmentBox">
       <label>✂️ অংশ কেটে ডাউনলোড / Download clips (optional)</label>
       <div class="segRow">
@@ -672,6 +1113,7 @@ PAGE = """<!DOCTYPE html>
       <div class="hint">কোনো অংশ যোগ না করলে পুরো ভিডিও নামবে /
         No segments = full video. প্রতিটি অংশ আলাদা ফাইল হবে /
         Each segment becomes its own file.</div>
+      <div id="chaptersBox"></div>
     </div>
     <button id="downloadBtn" onclick="downloadVideo()">
       ⬇️ ডাউনলোড করুন / Download</button>
@@ -685,6 +1127,28 @@ PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
+  <details id="queueBox">
+    <summary>📋 একাধিক লিংক Queue / Multi-link queue</summary>
+    <label for="queueUrls">প্রতি লাইনে একটি লিংক / One link per line</label>
+    <textarea id="queueUrls"
+      placeholder="https://...&#10;https://..."></textarea>
+    <button type="button" id="queueBtn" onclick="addQueueFromTextarea()"
+      style="background:#334155;color:#e2e8f0">
+      ➕ Queue-তে যোগ করে শুরু করুন / Add to queue &amp; start</button>
+    <ul id="queueList"></ul>
+  </details>
+  <details id="transcriptBox" style="display:none">
+    <summary>📝 Transcript</summary>
+    <pre id="transcriptText"></pre>
+    <button type="button" onclick="downloadTranscript()"
+      style="background:#334155;color:#e2e8f0">
+      ⬇️ Transcript .txt নামান / Download transcript .txt</button>
+  </details>
+  <details id="historyBox">
+    <summary>🕘 ইতিহাস / Download history</summary>
+    <ul id="historyList"></ul>
+    <div class="hint" id="historyNote"></div>
+  </details>
   <div id="clipLinks"></div>
   <div class="spinner" id="spinner"></div>
   <div id="status"></div>
@@ -747,12 +1211,12 @@ function showProgress(p) {
   }
   $("progressText").textContent = segPrefix + txt;
 }
-async function pollJob(jobId) {
+async function pollJob(jobId, onProgress) {
   while (true) {
     const r = await fetch("/api/progress/" + jobId);
     const p = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(p.detail || "Progress check failed");
-    showProgress(p);
+    if (onProgress) onProgress(p); else showProgress(p);
     if (p.status === "done") return p;
     if (p.status === "error") throw new Error(p.error || "Download failed");
     await new Promise(res => setTimeout(res, 500));
@@ -844,6 +1308,7 @@ function renderSegments() {
     li.appendChild(span); li.appendChild(btn);
     ul.appendChild(li);
   });
+  updateFilenamePreview();
 }
 function addSegment() {
   const start = parseTime($("segStart").value);
@@ -868,6 +1333,313 @@ function addSegment() {
   setStatus("অংশ যোগ হয়েছে / Segment added: " +
             fmtTime(start) + " → " + fmtTime(end), "ok");
 }
+const IS_LOCAL = false;
+let currentTitle = "";
+let currentUrl = "";
+let transcriptData = null;
+function toggleTheme() {
+  const light = document.body.classList.toggle("light");
+  try { localStorage.setItem("vdl_theme", light ? "light" : "dark"); }
+  catch (e) {}
+  $("themeBtn").textContent = light ? "🌙 Dark" : "☀️ Light";
+}
+(function initTheme() {
+  try {
+    if (localStorage.getItem("vdl_theme") === "light") {
+      document.body.classList.add("light");
+      document.addEventListener("DOMContentLoaded", () => {
+        $("themeBtn").textContent = "🌙 Dark";
+      });
+    }
+  } catch (e) {}
+  if ("serviceWorker" in navigator &&
+      (location.protocol === "https:" ||
+       location.hostname === "127.0.0.1" ||
+       location.hostname === "localhost")) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+})();
+function currentOptions() {
+  return {
+    vertical: $("optVertical").checked,
+    make_gif: $("optGif").checked,
+    gif_fps: parseInt($("gifFps").value) || 12,
+    gif_width: parseInt($("gifWidth").value) || 480,
+    output_format: $("optFormat").value,
+    subtitle_lang: $("subtitleLang").value,
+    embed_subtitles: $("optEmbedSubs").checked,
+    embed_metadata: $("optMetadata").checked
+  };
+}
+function updateFilenamePreview() {
+  const el = $("filenamePreview");
+  if (!el || !currentTitle) return;
+  const quality = $("quality").value;
+  let ext = quality === "Audio MP3" ? "mp3"
+    : $("optGif").checked ? "gif" : $("optFormat").value;
+  let name = currentTitle.replace(/[\\/:*?"<>|]+/g, " ").slice(0, 60).trim();
+  if ($("optVertical").checked && !$("optGif").checked &&
+      quality !== "Audio MP3") name += "_vertical";
+  if (segments.length)
+    name += "_clip1_" + fmtTime(segments[0].start).replace(/:/g, "-") +
+            "_" + fmtTime(segments[0].end).replace(/:/g, "-") +
+            (segments.length > 1 ? " … (+" + (segments.length - 1) + ")" : "");
+  el.textContent = "📄 ফাইলের নাম হবে / File name: " + name + "." + ext;
+}
+function populateSubtitles(subs) {
+  const sel = $("subtitleLang");
+  sel.innerHTML = '<option value="">নেই / None</option>';
+  (subs || []).forEach(s => {
+    const o = document.createElement("option");
+    o.value = s.code;
+    o.textContent = s.name + " (" + s.code + ")";
+    sel.appendChild(o);
+  });
+}
+function renderChapters(chapters) {
+  const box = $("chaptersBox");
+  box.innerHTML = "";
+  if (!chapters || !chapters.length) return;
+  const label = document.createElement("label");
+  label.textContent = "📑 Chapter থেকে অংশ / Chapters";
+  box.appendChild(label);
+  chapters.forEach(c => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "chapterBtn";
+    b.textContent = fmtTime(c.start) + " " + c.title;
+    b.onclick = () => {
+      if (c.end > c.start) {
+        segments.push({start: c.start, end: c.end});
+        renderSegments();
+        setStatus("Chapter অংশ যোগ হয়েছে / Chapter added: " +
+                  c.title, "ok");
+      }
+    };
+    box.appendChild(b);
+  });
+}
+async function downloadThumbnail() {
+  const url = $("url").value.trim();
+  if (!url) return;
+  setStatus("Thumbnail নামছে… / Downloading thumbnail…");
+  try {
+    const r = await fetch("/api/thumbnail", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({url})
+    });
+    if (IS_LOCAL) {
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.detail || "Failed");
+      setStatus("✅ Thumbnail সেভ হয়েছে / Saved: " + data.path, "ok");
+    } else {
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        throw new Error(data.detail || "Failed");
+      }
+      const blob = await r.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = (currentTitle || "thumbnail") + "_thumbnail.jpg";
+      document.body.appendChild(a); a.click(); a.remove();
+      setStatus("✅ Thumbnail নামানো হয়েছে / Thumbnail downloaded", "ok");
+    }
+  } catch (e) { setStatus(e.message, "error"); }
+}
+async function fetchTranscript() {
+  const url = $("url").value.trim();
+  if (!url) return;
+  setStatus("Transcript খুঁজছি… / Fetching transcript…");
+  try {
+    const r = await fetch("/api/transcript", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({url})
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.detail || "Failed");
+    transcriptData = data;
+    $("transcriptBox").style.display = "block";
+    $("transcriptBox").open = true;
+    $("transcriptText").textContent = data.text;
+    setStatus("✅ Transcript পাওয়া গেছে (" + data.lang + ") / " +
+              "Transcript ready (" + data.lang + ")", "ok");
+  } catch (e) { setStatus(e.message, "error"); }
+}
+function downloadTranscript() {
+  if (!transcriptData) return;
+  const blob = new Blob([transcriptData.text],
+                        {type: "text/plain;charset=utf-8"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = (transcriptData.title || "transcript") + "_transcript.txt";
+  document.body.appendChild(a); a.click(); a.remove();
+}
+// ---- Playlist ----
+let playlistEntries = [];
+function showPlaylist(data) {
+  playlistEntries = data.entries || [];
+  $("preview").style.display = "none";
+  $("playerWrap").style.display = "none";
+  $("playlistBox").style.display = "block";
+  $("playlistTitle").textContent = "📃 " + data.title + " — " +
+    data.count + "টি ভিডিও / videos" +
+    (data.count > 50 ? " (সর্বোচ্চ ৫০টি নামবে / max 50)" : "");
+  const ul = $("playlistEntries");
+  ul.innerHTML = "";
+  playlistEntries.forEach((e, i) => {
+    const li = document.createElement("li");
+    const label = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.checked = i < 50; cb.dataset.index = i;
+    const span = document.createElement("span");
+    span.textContent = (i + 1) + ". " + e.title +
+      (e.duration ? " • " + fmtDuration(e.duration) : "");
+    label.appendChild(cb); label.appendChild(span);
+    li.appendChild(label);
+    ul.appendChild(li);
+  });
+  setStatus("Playlist পাওয়া গেছে — বেছে নামান / " +
+            "Playlist found, pick videos to download.", "ok");
+}
+function downloadPlaylist() {
+  const boxes = $("playlistEntries").querySelectorAll("input:checked");
+  const urls = Array.from(boxes).slice(0, 50)
+    .map(cb => playlistEntries[cb.dataset.index].url);
+  if (!urls.length) {
+    setStatus("আগে ভিডিও বাছুন / Select at least one video", "error");
+    return;
+  }
+  addToQueue(urls, $("playlistQuality").value);
+}
+// ---- Multi-link queue ----
+let queue = [];
+let queueRunning = false;
+function addQueueFromTextarea() {
+  const urls = $("queueUrls").value.split("\n")
+    .map(s => s.trim()).filter(Boolean);
+  if (!urls.length) {
+    setStatus("আগে লিংক দিন / Paste links first", "error");
+    return;
+  }
+  $("queueUrls").value = "";
+  addToQueue(urls, $("quality").value || "Best");
+}
+function addToQueue(urls, quality) {
+  const opts = currentOptions();
+  urls.forEach(url => queue.push({
+    url, quality, options: opts, status: "waiting",
+    percent: 0, filename: "", jobId: null
+  }));
+  $("queueBox").open = true;
+  renderQueue();
+  processQueue();
+}
+function renderQueue() {
+  const ul = $("queueList");
+  ul.innerHTML = "";
+  queue.forEach((item, i) => {
+    const li = document.createElement("li");
+    let txt = (i + 1) + ". " + item.url + "\n";
+    if (item.status === "waiting") txt += "⏳ অপেক্ষায় / Waiting";
+    else if (item.status === "downloading")
+      txt += "⬇️ " + Math.round(item.percent || 0) + "%";
+    else if (item.status === "done")
+      txt += "✅ " + (item.filename || "Done");
+    else if (item.status === "error") txt += "❌ " + item.error;
+    li.textContent = txt;
+    if (!IS_LOCAL && item.status === "done" && item.jobId) {
+      const a = document.createElement("a");
+      a.href = "/api/file/" + item.jobId + "/1";
+      a.download = item.filename || "video.mp4";
+      a.textContent = " ⬇️ নামান / Download file";
+      li.appendChild(a);
+    }
+    ul.appendChild(li);
+  });
+}
+async function processQueue() {
+  if (queueRunning) return;
+  queueRunning = true;
+  try {
+    for (const item of queue) {
+      if (item.status !== "waiting") continue;
+      item.status = "downloading"; renderQueue();
+      try {
+        const r = await fetch("/api/download", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({url: item.url, quality: item.quality,
+                                segments: [], ...item.options})
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.detail || "Download failed");
+        item.jobId = data.job_id;
+        const p = await pollJob(data.job_id, prog => {
+          item.percent = prog.percent || 0;
+          renderQueue();
+        });
+        item.status = "done";
+        item.filename = (p.files && p.files[0] &&
+                         (p.files[0].path || p.files[0].filename)) ||
+                        p.filename || "";
+        if (!IS_LOCAL) recordCloudHistory(item.url, item.quality,
+                                          p.filename);
+      } catch (e) {
+        item.status = "error"; item.error = e.message;
+      }
+      renderQueue();
+    }
+  } finally {
+    queueRunning = false;
+    if (IS_LOCAL) loadHistory();
+  }
+}
+// ---- History ----
+function recordCloudHistory(url, quality, filename) {
+  try {
+    const h = JSON.parse(localStorage.getItem("vdl_history") || "[]");
+    h.unshift({title: currentTitle, url, quality, filename,
+               date: new Date().toLocaleString()});
+    localStorage.setItem("vdl_history", JSON.stringify(h.slice(0, 100)));
+  } catch (e) {}
+  loadHistory();
+}
+async function loadHistory() {
+  const ul = $("historyList");
+  if (!ul) return;
+  let items = [];
+  if (IS_LOCAL) {
+    try {
+      const r = await fetch("/api/history");
+      items = (await r.json()).history || [];
+    } catch (e) {}
+    $("historyNote").textContent =
+      "ফাইল Downloads ফোল্ডারে আছে / Files are in your Downloads folder.";
+  } else {
+    try {
+      items = JSON.parse(localStorage.getItem("vdl_history") || "[]");
+    } catch (e) {}
+    $("historyNote").textContent =
+      "এই browser-এর ইতিহাস / History stored in this browser only.";
+  }
+  ul.innerHTML = "";
+  if (!items.length) {
+    ul.innerHTML = "<li>এখনো কিছু নামানো হয়নি / Nothing downloaded yet</li>";
+    return;
+  }
+  items.slice(0, 50).forEach(h => {
+    const li = document.createElement("li");
+    li.textContent = (h.title || h.filename || "") + "\n" +
+      (h.filename || "") + " • " + (h.quality || "") + " • " +
+      (h.date || "") + (h.path ? "\n" + h.path : "");
+    const btn = document.createElement("button");
+    btn.type = "button"; btn.className = "chapterBtn";
+    btn.textContent = "🔁 আবার নামান / Re-download";
+    btn.onclick = () => { $("url").value = h.url; fetchInfo(); };
+    li.appendChild(document.createElement("br"));
+    li.appendChild(btn);
+    ul.appendChild(li);
+  });
+}
 async function fetchInfo() {
   const url = $("url").value.trim();
   if (!url) { setStatus("আগে লিংক দিন / Paste a link first.", "error"); return; }
@@ -879,6 +1651,10 @@ async function fetchInfo() {
     });
     const data = await r.json();
     if (!r.ok) throw new Error(data.detail || "Error");
+    if (data.is_playlist) { showPlaylist(data); return; }
+    $("playlistBox").style.display = "none";
+    currentTitle = data.title || "";
+    currentUrl = url;
     $("thumb").src = data.thumbnail || "";
     $("thumb").style.display = data.thumbnail ? "block" : "none";
     $("title").textContent = data.title;
@@ -892,6 +1668,9 @@ async function fetchInfo() {
     videoDuration = data.duration || null;
     segments = []; renderSegments();
     setupPreview(data.preview);
+    populateSubtitles(data.subtitles);
+    renderChapters(data.chapters);
+    updateFilenamePreview();
     $("preview").style.display = "block";
     setStatus("কোয়ালিটি বেছে ডাউনলোড করুন / Pick a quality and download.", "ok");
   } catch (e) {
@@ -911,7 +1690,7 @@ async function downloadVideo() {
   try {
     const r = await fetch("/api/download", {
       method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({url, quality, segments})
+      body: JSON.stringify({url, quality, segments, ...currentOptions()})
     });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.detail || "Download failed");
@@ -928,6 +1707,7 @@ async function downloadVideo() {
       });
       setStatus("✅ তৈরি! প্রতিটি অংশের link-এ click করে নামান। / " +
                 "Ready — click each clip link to download.", "ok");
+      recordCloudHistory(url, quality, p.filename);
       return;
     }
     $("progressText").textContent =
@@ -948,10 +1728,12 @@ async function downloadVideo() {
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     setStatus("✅ ডাউনলোড শেষ / Download complete: " + name, "ok");
+    recordCloudHistory(url, quality, name);
   } catch (e) {
     setStatus(e.message, "error");
   } finally { busy(false); }
 }
+loadHistory();
 $("url").addEventListener("keydown", e => {
   if (e.key === "Enter") fetchInfo();
 });
