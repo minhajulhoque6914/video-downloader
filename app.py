@@ -92,6 +92,12 @@ def base_opts() -> dict:
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
+        # Datacenter IPs (cloud hosting) often fail with the default web
+        # client; these clients usually work without a PO token.
+        "extractor_args": {
+            "youtube": {"player_client": ["android_vr", "tv", "web_safari",
+                                          "mweb", "web"]},
+        },
     }
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
