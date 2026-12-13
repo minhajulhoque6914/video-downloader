@@ -146,11 +146,12 @@ def api_info(req: UrlRequest):
             detail="ভিডিওটি ৩ ঘণ্টার বেশি লম্বা, এই সার্ভারে ডাউনলোড হবে না। / "
                    "Video is longer than 3 hours; too large for this server.")
 
+    # All actually-available heights (Facebook may expose e.g. 540/640/1280
+    # only — filtering to a fixed list left just "Best").
     heights = sorted(
         {f.get("height") for f in info.get("formats", []) if f.get("height")},
         reverse=True)
-    available = ["Best"] + [f"{h}p" for h in heights
-                            if f"{h}p" in QUALITIES] + ["Audio MP3"]
+    available = ["Best"] + [f"{h}p" for h in heights[:8]] + ["Audio MP3"]
 
     return {
         "title": info.get("title") or "(untitled)",
@@ -164,7 +165,9 @@ def api_info(req: UrlRequest):
 @app.post("/api/download")
 def api_download(req: DownloadRequest):
     url = validate_url(req.url)
-    quality = req.quality if req.quality in QUALITIES else "Best"
+    quality = req.quality if (req.quality in QUALITIES
+                               or re.fullmatch(r"\d+p", req.quality or "")) \
+        else "Best"
 
     if not download_lock.acquire(blocking=False):
         raise HTTPException(
