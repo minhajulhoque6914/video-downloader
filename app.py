@@ -530,13 +530,16 @@ def run_ffmpeg(args):
 
 def make_vertical(ffmpeg, src, dst):
     """1080x1920 (9:16) with blurred background fill."""
+    # Blur at half size then upscale: far less RAM/CPU (cloud free tier
+    # OOM-restarted with full-size gblur + medium preset).
     vf = ("split[a][b];"
-          "[a]scale=1080:1920:force_original_aspect_ratio=increase,"
-          "crop=1080:1920,gblur=sigma=50[bg];"
+          "[a]scale=540:960:force_original_aspect_ratio=increase,"
+          "crop=540:960,gblur=sigma=25,scale=1080:1920[bg];"
           "[b]scale=1080:-2[fg];"
           "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
     run_ffmpeg([ffmpeg, "-y", "-i", str(src), "-filter_complex", vf,
-                "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                "-threads", "2",
                 "-c:a", "aac", "-b:a", "160k", str(dst)])
 
 
